@@ -11,11 +11,13 @@ Build a production-minded, end-to-end **ELT data pipeline** for e-commerce order
 ### Completed
 - [x] **Milestone 0 — Project Setup:** Repository structure, virtual environment, `.gitignore`, `.env.example`, and `requirements.txt`.
 - [x] **Milestone 1 — Extract (Raw Layer):** Built `src/pipelines/extract_orders.py` to pull order/cart data from a REST API into Hive-partitioned JSONL files (`dt=YYYY-MM-DD`) with strict date validation, request timeouts, and fail-fast HTTP error handling.
-- [x]  **Milestone 2 — Validate (Data Quality Gate):** Build `src/pipelines/validate_orders.py` to enforce the raw data contract (non-empty files, valid JSON, required fields, unique IDs, numeric range checks) and output a structured `validation_report.json`.
+- [x] **Milestone 2 — Validate (Data Quality Gate):** Built `src/pipelines/validate_orders.py` to enforce the raw data contract (non-empty files, valid JSON, required fields, unique IDs, numeric range checks) and output a structured `validation_report.json`.
+- [x] **Milestone 3 — Load Raw (ELT):** Built `src/pipelines/load_raw.py` to enforce the validation gate and load raw JSONL partitions into **DuckDB** (`raw_orders`) using transactional delete-insert for idempotency.
+- [x] **Milestone 4A — Transform SQL Modeling:** Authored `sql/create_tables.sql` and `sql/incremental_orders_load.sql` implementing watermark-based incremental loading, partition-scoped rebuilds, `ROW_NUMBER()` deduplication, and daily aggregation.
+
 ### Next Steps
-- [ ] **Milestone 3 — Load Raw (ELT):** Load validated raw JSONL partitions into a local **DuckDB** warehouse.
-- [ ] **Milestone 4 — Transform (Incremental SQL):** Implement watermark-based incremental loading, `ROW_NUMBER()` deduplication, nested product flattening, and partition-safe daily summary tables.
-- [ ] **Milestone 5 — Productionize & Test:** Add structured logging, retry logic, unit tests with `pytest`, and document engineering trade-offs.
+- [ ] **Milestone 4B — Transform Runner:** Build `src/pipelines/transform_orders.py` to execute the incremental SQL, upsert `orders_daily_summary`, and update `pipeline_watermarks` atomically.
+- [ ] **Milestone 5 — Productionize & Test:** Add unit tests (`pytest`) with valid/invalid fixtures, structured logging, retry logic, and document engineering trade-offs.
 - [ ] **Milestone 6 — Orchestration (Bonus):** Connect all stages via a unified CLI runner (`src/main.py`) or an Airflow DAG.
 
 ---
@@ -39,9 +41,9 @@ Source API -> Raw Layer (JSONL) -> Validation Gate -> DuckDB Raw Table -> Increm
 | :--- | :--- | :--- | :--- |
 | **Extract** | Fetch order payloads from REST API with timeout and HTTP checks | Python (`requests`) | Done |
 | **Raw Storage** | Save immutable records in date-partitioned JSON Lines files | Local JSONL (`dt=YYYY-MM-DD`) | Done |
-| **Validate** | Enforce schema, null, uniqueness, and business rules; output report | Python (`json`) | Next |
-| **Load Raw** | Ingest validated raw partitions into analytical storage | DuckDB | Planned |
-| **Transform** | Incremental load using watermark, deduplication, and daily aggregation | SQL (DuckDB) | Planned |
+| **Validate** | Enforce schema, null, uniqueness, and business rules; output report | Python (`json`) | Done |
+| **Load Raw** | Enforce quality gate and load raw partitions transactionally | DuckDB | Done |
+| **Transform** | Incremental load using watermark, deduplication, and daily aggregation | SQL (DuckDB) | In Progress (SQL Ready) |
 | **Test** | Automated unit tests for validation rules and transformations | `pytest` | Planned |
 
 ---
@@ -82,14 +84,23 @@ cp .env.example .env
 
 ## Run
 
-Extract raw order records for a specific partition date:
+Run each pipeline stage for a specific partition date:
 
 ```bash
-python src/pipelines/extract_orders.py --run-date 2026-11-12
+# 1. Extract raw orders from API to JSONL
+python src/pipelines/extract_orders.py --run-date 2026-11-22
+
+# 2. Validate raw payload against data contract
+python src/pipelines/validate_orders.py --run-date 2026-11-22
+
+# 3. Load validated partition into DuckDB (raw_orders)
+python src/pipelines/load_raw.py --run-date 2026-11-22
 ```
 
-**Expected Output:**
-`data/raw/orders/dt=2026-11-12/orders.jsonl` (one JSON object per line).
+**Expected Outputs:**
+- Raw partition: `data/raw/orders/dt=2026-11-22/orders.jsonl`
+- Validation audit log: `data/staging/orders/dt=2026-11-22/validation_report.json`
+- Analytical warehouse table: `raw_orders` inside `data/warehouse.duckdb`
 
 ---
 
@@ -125,17 +136,19 @@ python src/pipelines/extract_orders.py --run-date 2026-11-12
 }
 ```
 
+---
+
 ## Reliability & Engineering Decisions
 
-### Implemented (Milestone 1)
-- **Idempotency (Extract Layer):** Writes to a date-specific Hive-style partition (`dt=YYYY-MM-DD/orders.jsonl`) using overwrite mode (`"w"`). Rerunning the same date cleanly replaces that day's file without duplicating records or affecting other dates.
-- **Fail-Fast Error Handling:** Validates `--run-date` ISO format via `argparse` before making network calls, enforces explicit HTTP timeouts, calls `response.raise_for_status()` before JSON parsing, and re-raises exceptions so failures never pass silently.
-- **Raw Layer Replayability (ELT):** Persists raw API payloads as JSON Lines (`.jsonl`) before transformation so downstream logic can be updated and re-run without re-querying the source API.
+### Implemented
+- **Idempotency (Extract & Raw Load):** Extract writes to Hive-style date partitions (`dt=YYYY-MM-DD`) in overwrite mode (`"w"`). Raw loading uses transactional **delete-insert** (`BEGIN` / `DELETE WHERE run_date = ?` / `INSERT` / `COMMIT` with `ROLLBACK` on failure) so reruns never duplicate rows or leave partial partitions.
+- **Data Quality Circuit Breaker:** `validate_orders.py` writes an audit report (`validation_report.json`) before raising a `ValueError` on failures, and `load_raw.py` refuses to ingest any partition without a `PASSED` report.
+- **Fail-Fast Error Handling:** Validates `--run-date` ISO format via `argparse`, enforces HTTP timeouts, checks `raise_for_status()` before JSON parsing, and re-raises exceptions to prevent silent failures.
+- **Raw Layer Replayability (ELT):** Persists raw API payloads as JSON Lines (`.jsonl`) and loads them into `raw_orders` with ingestion metadata (`run_date`, `ingested_at`) before SQL transformation.
 
-### Planned (Upcoming Milestones)
-- **Data Quality Circuit Breaker:** Halt downstream loading on contract violations while saving an audit report (`validation_report.json`).
-- **Incremental Watermark & Deduplication:** Use `ROW_NUMBER()` over primary keys and partition-scoped rebuilds to handle late-arriving data safely.
-- **Retry & Backoff:** Handle transient API timeouts and HTTP `5xx` errors cleanly.
+### In Progress / Planned
+- **Incremental Watermark & Deduplication:** SQL logic authored (`sql/incremental_orders_load.sql`) using watermark filtering, affected-partition rebuilds, and `ROW_NUMBER()` deduplication; Python execution runner (`transform_orders.py`) in progress.
+- **Automated Testing & Retry:** Unit tests via `pytest` and transient API retry/backoff logic.
 
 ---
 
@@ -147,8 +160,13 @@ python src/pipelines/extract_orders.py --run-date 2026-11-12
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
+├── sql/
+│   ├── create_tables.sql
+│   └── incremental_orders_load.sql
 └── src/
     └── pipelines/
-        └── extract_orders.py
+        ├── extract_orders.py
+        ├── validate_orders.py
+        └── load_raw.py
 ```
-*(Folders `sql/`, `tests/`, and `data/` will be populated in Milestones 2–5; `data/` and `.env` are excluded via `.gitignore`.)*
+*(Folders `tests/` and `data/` are omitted or excluded via `.gitignore`; `data/warehouse.duckdb` is generated locally at runtime.)*

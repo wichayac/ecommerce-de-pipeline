@@ -24,6 +24,7 @@ input_path = os.path.join("data", "raw", "orders", f"dt={run_date_str}", "orders
 report_path = os.path.join("data", "staging", "orders", f"dt={run_date_str}", "validation_report.json")
 safe_input_path = input_path.replace("\\","/")
 
+#quality gate 
 if not os.path.exists(input_path):
     raise FileNotFoundError(f"Raw file not found: {input_path}")
 
